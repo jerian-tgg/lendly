@@ -680,9 +680,13 @@ async function computeTrustScore(userId) {
   };
 
   // ── 5. Write to Firestore ──
+  const roundedUserRating = totalRatings > 0 ?
+    Math.round(actualAvg * 10) / 10 : 0.0;
   await db.collection("users").doc(userId).set({
     trustScore,
     trustScoreStats: stats,
+    rating: roundedUserRating,
+    reviewCount: totalRatings,
   }, {merge: true});
 
   return {trustScore, stats};
@@ -1667,30 +1671,77 @@ exports.onConversationStatusChange = functions.firestore
     });
 
 /**
+ * Recomputes aggregate rating and reviewCount on an item document server-side.
+ * @param {string} itemId Firestore item document ID
+ * @return {Promise<void>}
+ */
+async function recomputeItemRatingServer(itemId) {
+  if (!itemId) return;
+  const db = admin.firestore();
+  const itemRef = db.collection("items").doc(itemId);
+  const itemSnap = await itemRef.get();
+  if (!itemSnap.exists) return;
+
+  const reviewsSnap = await db
+      .collection("reviews")
+      .where("itemId", "==", itemId)
+      .get();
+
+  const ratings = [];
+  reviewsSnap.forEach((doc) => {
+    const r = Number(doc.data().rating || 0);
+    if (r > 0 && r <= 5) {
+      ratings.push(r);
+    }
+  });
+
+  const avg = ratings.length > 0 ?
+    Math.round(
+        (ratings.reduce((a, b) => a + b, 0) / ratings.length) * 10,
+    ) / 10 :
+    0.0;
+
+  await itemRef.set({
+    rating: avg,
+    reviewCount: ratings.length,
+  }, {merge: true});
+}
+
+/**
  * Firestore Trigger: When a review is created, updated, or deleted,
- * recalculate the trust score for the affected reviewee(s).
+ * recalculate the trust score and aggregate ratings for affected users
+ * and items server-side.
  */
 exports.onReviewWrite = functions.firestore
     .document("reviews/{reviewId}")
     .onWrite(async (change) => {
       const affectedUserIds = new Set();
+      const affectedItemIds = new Set();
 
       if (change.before.exists) {
         const d = change.before.data();
         if (d.revieweeId) affectedUserIds.add(d.revieweeId);
+        if (d.itemId) affectedItemIds.add(d.itemId);
       }
       if (change.after.exists) {
         const d = change.after.data();
         if (d.revieweeId) affectedUserIds.add(d.revieweeId);
+        if (d.itemId) affectedItemIds.add(d.itemId);
       }
 
-      const promises = [...affectedUserIds].map((uid) => {
+      const userPromises = [...affectedUserIds].map((uid) => {
         return computeTrustScore(uid).catch((err) => {
           console.error(`Trust score recalc error for ${uid}:`, err);
         });
       });
 
-      return Promise.all(promises);
+      const itemPromises = [...affectedItemIds].map((itemId) => {
+        return recomputeItemRatingServer(itemId).catch((err) => {
+          console.error(`Item rating recalc error for ${itemId}:`, err);
+        });
+      });
+
+      return Promise.all([...userPromises, ...itemPromises]);
     });
 
 /**

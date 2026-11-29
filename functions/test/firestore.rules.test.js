@@ -7,11 +7,15 @@ const {
   assertSucceeds,
 } = require("@firebase/rules-unit-testing");
 const {
+  collection,
   doc,
   getDoc,
+  getDocs,
+  query,
   setDoc,
   updateDoc,
   deleteDoc,
+  where,
 } = require("firebase/firestore");
 
 const PROJECT_ID = "lendly-rules-test";
@@ -62,6 +66,19 @@ describe("Firestore Security Rules", () => {
         balance: 200,
         isBlocked: false,
       });
+      await setDoc(doc(db, "users", "appraiser_1"), {
+        firstName: "Pro",
+        lastName: "Appraiser",
+        email: "appraiser@example.com",
+        isAppraiser: true,
+        businessVerificationStatus: "approved",
+      });
+      await setDoc(doc(db, "items", "item_1"), {
+        ownerId: "bob",
+        name: "Sony A7 III",
+        price: 500,
+        appraisalStatus: "pending",
+      });
       await setDoc(doc(db, "business_applications", "app_1"), {
         userId: "alice",
         businessName: "Alice Appraisals",
@@ -93,6 +110,29 @@ describe("Firestore Security Rules", () => {
       await setDoc(doc(db, "didit_events", "didit_1"), {
         status: "Approved",
       });
+      await setDoc(doc(db, "conversations", "alice_bob"), {
+        participants: ["alice", "bob"],
+        approved: true,
+        lastMessageText: "Hello",
+      });
+      await setDoc(
+          doc(db, "conversations", "alice_bob", "messages", "msg_1"),
+          {
+            senderId: "alice",
+            text: "Hello",
+          },
+      );
+      await setDoc(doc(db, "conversations", "auto_generated_convo_id"), {
+        participants: ["alice", "bob"],
+        approved: false,
+      });
+      await setDoc(
+          doc(db, "conversations", "auto_generated_convo_id", "messages", "m1"),
+          {
+            senderId: "bob",
+            text: "Legacy ID chat",
+          },
+      );
     });
   });
 
@@ -386,4 +426,94 @@ describe("Firestore Security Rules", () => {
         getDoc(doc(adminDb, "admin_wallet", "main", "ledger", "fee_1")),
     );
   });
+
+  it("allows participants to list conversations & read/write messages",
+      async () => {
+        const aliceDb = testEnv.authenticatedContext("alice", {
+          email: "alice@example.com",
+          email_verified: true,
+        }).firestore();
+        const charlieDb = testEnv.authenticatedContext("charlie", {
+          email: "charlie@example.com",
+          email_verified: true,
+        }).firestore();
+
+        // Participant can query own conversations via participants array
+        await assertSucceeds(getDocs(query(
+            collection(aliceDb, "conversations"),
+            where("participants", "array-contains", "alice"),
+        )));
+
+        // Participant can read & write messages in both deterministic and
+        // non-deterministic conversation IDs
+        await assertSucceeds(
+            getDocs(collection(aliceDb, "conversations", "alice_bob",
+                "messages")),
+        );
+        await assertSucceeds(
+            setDoc(doc(aliceDb, "conversations", "alice_bob",
+                "messages", "msg_2"), {
+              senderId: "alice",
+              text: "Hi Bob",
+            }),
+        );
+        await assertSucceeds(
+            getDocs(collection(aliceDb, "conversations",
+                "auto_generated_convo_id", "messages")),
+        );
+
+        // Non-participant cannot list all conversations or read/write others'
+        await assertFails(getDocs(collection(charlieDb, "conversations")));
+        await assertFails(
+            getDoc(doc(charlieDb, "conversations", "alice_bob")),
+        );
+        await assertFails(
+            getDocs(collection(charlieDb, "conversations", "alice_bob",
+                "messages")),
+        );
+      });
+
+  it("allows approved appraisers to update only appraisal fields on items",
+      async () => {
+        const appraiserDb = testEnv.authenticatedContext("appraiser_1", {
+          email: "appraiser@example.com",
+          email_verified: true,
+        }).firestore();
+        const aliceDb = testEnv.authenticatedContext("alice", {
+          email: "alice@example.com",
+          email_verified: true,
+        }).firestore();
+
+        // Approved appraiser can record QR meetup & submit certification
+        await assertSucceeds(updateDoc(doc(appraiserDb, "items", "item_1"), {
+          isOwnerMeetupVerified: true,
+          meetupVerificationMethod: "qr_scan",
+          appraisalStatus: "in_review",
+        }));
+        await assertSucceeds(updateDoc(doc(appraiserDb, "items", "item_1"), {
+          appraisalStatus: "certified",
+          conditionGrade: "Mint / Like New",
+          functionScore: 10,
+          cosmeticScore: 9,
+          certifiedByAppraiserId: "appraiser_1",
+        }));
+
+        // Appraiser CANNOT tamper with item price, ownerId, or delete the item
+        await assertFails(updateDoc(doc(appraiserDb, "items", "item_1"), {
+          price: 1,
+        }));
+        await assertFails(updateDoc(doc(appraiserDb, "items", "item_1"), {
+          ownerId: "appraiser_1",
+        }));
+        await assertFails(deleteDoc(doc(appraiserDb, "items", "item_1")));
+
+        // Regular user cannot self-promote to appraiser or certify items
+        await assertFails(updateDoc(doc(aliceDb, "users", "alice"), {
+          isAppraiser: true,
+          businessVerificationStatus: "approved",
+        }));
+        await assertFails(updateDoc(doc(aliceDb, "items", "item_1"), {
+          appraisalStatus: "certified",
+        }));
+      });
 });

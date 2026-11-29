@@ -20,6 +20,10 @@ class AppraisalDashboard extends StatefulWidget {
 class _AppraisalDashboardState extends State<AppraisalDashboard> with SingleTickerProviderStateMixin {
   late TabController _tabController;
   final TextEditingController _searchController = TextEditingController();
+  late final String _uid;
+  Future<DocumentSnapshot>? _userProfileFuture;
+  late final Stream<QuerySnapshot> _itemsStream;
+  Stream<QuerySnapshot>? _certifiedItemsStream;
   String _searchQuery = '';
   String _selectedCategory = 'All';
   String _filterType = 'all'; // 'all', 'my_specialty', 'needs_appraisal', 'requested', 'certified'
@@ -30,6 +34,16 @@ class _AppraisalDashboardState extends State<AppraisalDashboard> with SingleTick
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    if (_uid.isNotEmpty) {
+      _userProfileFuture =
+          FirebaseFirestore.instance.collection('users').doc(_uid).get();
+      _certifiedItemsStream = FirebaseFirestore.instance
+          .collection('items')
+          .where('certifiedByAppraiserId', isEqualTo: _uid)
+          .snapshots();
+    }
+    _itemsStream = FirebaseFirestore.instance.collection('items').snapshots();
   }
 
   @override
@@ -157,7 +171,7 @@ class _AppraisalDashboardState extends State<AppraisalDashboard> with SingleTick
 
   @override
   Widget build(BuildContext context) {
-    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final uid = _uid;
 
     return Scaffold(
       backgroundColor: const Color(0xFFF7FAFC),
@@ -171,11 +185,10 @@ class _AppraisalDashboardState extends State<AppraisalDashboard> with SingleTick
         iconTheme: const IconThemeData(color: Colors.black87),
       ),
       body: FutureBuilder<DocumentSnapshot>(
-        future: uid.isNotEmpty
-            ? FirebaseFirestore.instance.collection('users').doc(uid).get()
-            : null,
+        future: _userProfileFuture,
         builder: (context, userSnapshot) {
-          if (userSnapshot.connectionState == ConnectionState.waiting) {
+          if (userSnapshot.connectionState == ConnectionState.waiting &&
+              !userSnapshot.hasData) {
             return const Center(
               child: CircularProgressIndicator(color: Color(0xFF98259A)),
             );
@@ -493,9 +506,10 @@ class _AppraisalDashboardState extends State<AppraisalDashboard> with SingleTick
 
   Widget _buildBrowseAndRateTab(String uid, String specialization) {
     return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance.collection('items').snapshots(),
+      stream: _itemsStream,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !snapshot.hasData) {
           return const Center(child: CircularProgressIndicator(color: Color(0xFF98259A)));
         }
 
@@ -811,12 +825,10 @@ class _AppraisalDashboardState extends State<AppraisalDashboard> with SingleTick
 
   Widget _buildCertifiedHistoryTab(String uid) {
     return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('items')
-          .where('certifiedByAppraiserId', isEqualTo: uid)
-          .snapshots(),
+      stream: _certifiedItemsStream,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !snapshot.hasData) {
           return const Center(child: CircularProgressIndicator(color: Color(0xFF98259A)));
         }
 

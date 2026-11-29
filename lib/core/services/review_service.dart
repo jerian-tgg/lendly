@@ -89,18 +89,22 @@ class ReviewService {
 
     await reviewRef.set(reviewData, SetOptions(merge: true));
 
-    // 1. Update item rating and count in Firestore
+    // 1. Update item rating and count (server-side onReviewWrite is authoritative;
+    // client update is best-effort for owners/admins so reviewers never hit permission-denied)
     if (itemId != null && itemId.isNotEmpty) {
-      await recomputeItemRating(itemId);
+      try {
+        await recomputeItemRating(itemId);
+      } catch (_) {}
     }
 
-    // 2. Update user rating and count in Firestore
+    // 2. Update user rating and trust score (authoritatively computed server-side by onReviewWrite)
     if (revieweeId.isNotEmpty) {
-      await recomputeUserRating(revieweeId);
-      // Trigger trust score recalculation asynchronously
       try {
-        TrustScoreService().recalculateTrustScore(userId: revieweeId);
+        await recomputeUserRating(revieweeId);
       } catch (_) {}
+      TrustScoreService()
+          .recalculateTrustScore(userId: revieweeId)
+          .catchError((_) => null);
     }
   }
 
@@ -124,14 +128,17 @@ class ReviewService {
     await _firestore.collection('reviews').doc(reviewId).delete();
 
     if (itemId != null && itemId.isNotEmpty) {
-      await recomputeItemRating(itemId);
+      try {
+        await recomputeItemRating(itemId);
+      } catch (_) {}
     }
     if (revieweeId.isNotEmpty) {
-      await recomputeUserRating(revieweeId);
-      // Trigger trust score recalculation asynchronously
       try {
-        TrustScoreService().recalculateTrustScore(userId: revieweeId);
+        await recomputeUserRating(revieweeId);
       } catch (_) {}
+      TrustScoreService()
+          .recalculateTrustScore(userId: revieweeId)
+          .catchError((_) => null);
     }
   }
 

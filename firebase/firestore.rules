@@ -17,12 +17,36 @@ service cloud.firestore {
       );
     }
 
+    function isApprovedAppraiser() {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isAppraiser', false) == true &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('businessVerificationStatus', '') == 'approved';
+    }
+
     // ── Items collection ────────────────────────────────────────────────────
     // Anyone (including unauthenticated visitors) can read items to browse & search
     match /items/{itemId} {
       allow read: if true;
       allow create: if request.auth != null;
-      allow update, delete: if isAdmin() || (request.auth != null && resource.data.ownerId == request.auth.uid);
+      allow update: if isAdmin() ||
+        (request.auth != null && resource.data.ownerId == request.auth.uid) ||
+        (
+          isApprovedAppraiser() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'functionScore', 'cosmeticScore', 'overallScore',
+            'conditionGrade', 'condition', 'appraisedCondition',
+            'appraisalValue', 'appraisal', 'appraisalVisibility',
+            'appraisalStatus', 'appraisalRequested',
+            'certifiedByAppraiserId', 'certifiedByBusinessName',
+            'certifiedByLicense', 'certifiedBySpecialty',
+            'appraisalCertificateId', 'appraiserNotes', 'appraisedDate',
+            'isSerialVerified', 'isCleanWorking', 'isDepositRecommended',
+            'isOwnerMeetupVerified', 'meetupVerificationMethod',
+            'meetupVerifiedAt', 'hasDefects', 'documentedDefects'
+          ])
+        );
+      allow delete: if isAdmin() || (request.auth != null && resource.data.ownerId == request.auth.uid);
     }
 
     // ── Users collection ────────────────────────────────────────────────────
@@ -31,14 +55,16 @@ service cloud.firestore {
       allow read: if true;
 
       // Users can create/update their own profile, but CANNOT set or tamper
-      // with privileged moderation, role, trust score, or balance fields.
+      // with privileged moderation, role, trust score, appraiser approval, or balance fields.
       // Admins have full create/update/delete access.
       allow create: if isAdmin() || (
         request.auth != null && request.auth.uid == userId &&
         !request.resource.data.keys().hasAny([
           'trustScore', 'trustScoreStats', 'trustScorePenalty',
           'balance', 'totalFeesCollected', 'role', 'isAdmin', 'isBlocked'
-        ])
+        ]) &&
+        request.resource.data.get('isAppraiser', false) != true &&
+        request.resource.data.get('businessVerificationStatus', 'none') != 'approved'
       );
 
       allow update: if isAdmin() || (
@@ -46,7 +72,15 @@ service cloud.firestore {
         !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           'trustScore', 'trustScoreStats', 'trustScorePenalty',
           'balance', 'totalFeesCollected', 'role', 'isAdmin', 'isBlocked'
-        ])
+        ]) &&
+        !(
+          request.resource.data.get('isAppraiser', false) == true &&
+          resource.data.get('isAppraiser', false) != true
+        ) &&
+        !(
+          request.resource.data.get('businessVerificationStatus', '') == 'approved' &&
+          resource.data.get('businessVerificationStatus', '') != 'approved'
+        )
       );
 
       allow delete: if isAdmin();
@@ -60,12 +94,31 @@ service cloud.firestore {
 
     // ── Conversations ────────────────────────────────────────────────────────
     match /conversations/{convoId} {
-      allow read, write: if isAdmin() || (request.auth != null &&
-        (request.auth.uid in convoId.split('_')));
+      // `list` supports `.where('participants', arrayContains: uid)` queries.
+      allow list: if isAdmin() || (
+        request.auth != null &&
+        request.auth.uid in resource.data.participants
+      );
+      // `get` supports both participant array membership and pre-creation
+      // lookups by deterministic `uid1_uid2` / `appraisal_uid1_uid2_itemId` IDs.
+      allow get: if isAdmin() || (request.auth != null && (
+        request.auth.uid in convoId.split('_') ||
+        (resource != null && request.auth.uid in resource.data.participants)
+      ));
+      allow create: if isAdmin() || (request.auth != null && (
+        request.auth.uid in request.resource.data.participants ||
+        request.auth.uid in convoId.split('_')
+      ));
+      allow update, delete: if isAdmin() || (request.auth != null && (
+        request.auth.uid in resource.data.participants ||
+        request.auth.uid in convoId.split('_')
+      ));
 
       match /messages/{messageId} {
-        allow read, write: if isAdmin() || (request.auth != null &&
-          (request.auth.uid in convoId.split('_')));
+        allow read, write: if isAdmin() || (request.auth != null && (
+          request.auth.uid in convoId.split('_') ||
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convoId)).data.participants
+        ));
       }
     }
 
