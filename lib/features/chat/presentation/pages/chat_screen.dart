@@ -13,6 +13,7 @@ import 'package:lendly/features/wallet/data/repositories/wallet_repository.dart'
 import 'package:lendly/features/items/presentation/pages/electronic_contract_page.dart';
 import 'package:lendly/features/items/presentation/pages/item_detail_screen.dart';
 import 'package:lendly/features/items/presentation/pages/report_screen.dart';
+import 'package:lendly/core/services/review_service.dart';
 import 'package:lendly/features/profile/presentation/widgets/review_dialog.dart';
 import 'package:lendly/features/appraisal/domain/models/appraisal_model.dart';
 import 'package:lendly/features/appraisal/presentation/widgets/appraisal_form_dialog.dart';
@@ -359,6 +360,24 @@ class _ChatScreenState extends State<ChatScreen> {
       return;
     }
 
+    final hasBorrowed = await ReviewService().hasUserBorrowedItem(
+      userId: currentUser.uid,
+      itemId: itemId,
+    );
+    if (!hasBorrowed) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'You can only review this product after you have borrowed it.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (!mounted) return;
     final result = await showDialog<bool>(
       context: context,
       builder: (_) => ReviewDialog(
@@ -877,6 +896,14 @@ class _ChatScreenState extends State<ChatScreen> {
             final itemName = itemData['name'] ?? itemData['title'] ?? 'Item';
             final itemOwnerId = itemData['ownerId'] as String? ?? ownerId;
             final itemOwnerName = itemData['ownerName'] as String? ?? widget.otherUserName;
+            final canReviewItem = !isAppraisalChat &&
+                !isOwner &&
+                effectiveItemId.isNotEmpty &&
+                ReviewService.isEligibleBorrowedConversation(
+                  convoData,
+                  userId: widget.currentUserId,
+                  itemId: effectiveItemId,
+                );
 
             return Scaffold(
               backgroundColor: const Color(0xFFF7FAFC),
@@ -931,7 +958,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   },
                 ),
                 actions: [
-                  if (!isAppraisalChat && !isOwner && effectiveItemId.isNotEmpty)
+                  if (canReviewItem)
                     IconButton(
                       icon: const Icon(Icons.star_rounded, color: Colors.amber),
                       tooltip: 'Rate & Review Item',
@@ -986,7 +1013,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             ],
                           ),
                         ),
-                      if (!isAppraisalChat && !isOwner && effectiveItemId.isNotEmpty)
+                      if (canReviewItem)
                         const PopupMenuItem(
                           value: 'review_item',
                           child: Row(
@@ -1063,7 +1090,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             onViewItem: effectiveItemId.isNotEmpty
                                 ? () => _navigateToItemDetail(effectiveItemId, itemData)
                                 : null,
-                            onReviewItem: (!isOwner && effectiveItemId.isNotEmpty)
+                            onReviewItem: canReviewItem
                                 ? () => _openItemReviewDialog(
                                       itemId: effectiveItemId,
                                       itemTitle: itemName,
@@ -1148,7 +1175,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                       onViewItem: effectiveItemId.isNotEmpty
                                           ? () => _navigateToItemDetail(effectiveItemId, itemData)
                                           : null,
-                                      onReviewItem: (!isOwner && effectiveItemId.isNotEmpty)
+                                      onReviewItem: canReviewItem
                                           ? () => _openItemReviewDialog(
                                                 itemId: effectiveItemId,
                                                 itemTitle: itemName,

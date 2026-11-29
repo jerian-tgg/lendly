@@ -34,11 +34,19 @@ class _ItemDetailScreenState extends State<ItemDetailScreen> {
   DateTime? _endDate;
   int _currentImageIndex = 0;
   Map<String, dynamic>? _currentUserProfile;
+  Stream<bool>? _hasBorrowedItemStream;
 
   @override
   void initState() {
     super.initState();
     _fetchCurrentUserProfile();
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid != null && widget.itemId.isNotEmpty) {
+      _hasBorrowedItemStream = ReviewService().watchHasBorrowedItem(
+        userId: uid,
+        itemId: widget.itemId,
+      );
+    }
   }
 
   Future<void> _fetchCurrentUserProfile() async {
@@ -179,6 +187,24 @@ class _ItemDetailScreenState extends State<ItemDetailScreen> {
       return;
     }
 
+    final hasBorrowed = await ReviewService().hasUserBorrowedItem(
+      userId: currentUserId,
+      itemId: widget.itemId,
+    );
+    if (!hasBorrowed) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'You can only review this product after you have borrowed it.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (!context.mounted) return;
     final result = await showDialog<bool>(
       context: context,
       builder: (_) => ReviewDialog(
@@ -2119,17 +2145,60 @@ class _ItemDetailScreenState extends State<ItemDetailScreen> {
                         ],
                       ),
                       if (!isOwner)
-                        ElevatedButton.icon(
-                          onPressed: () => _openReviewDialog(context, ownerId, ownerName, title),
-                          icon: const Icon(Icons.rate_review_outlined, size: 16),
-                          label: const Text('Write Review', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF98259A),
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                            elevation: 0,
-                          ),
+                        StreamBuilder<bool>(
+                          stream: _hasBorrowedItemStream,
+                          initialData: false,
+                          builder: (context, borrowSnap) {
+                            final canReview = borrowSnap.data == true;
+                            if (canReview) {
+                              return ElevatedButton.icon(
+                                onPressed: () => _openReviewDialog(context, ownerId, ownerName, title),
+                                icon: const Icon(Icons.rate_review_outlined, size: 16),
+                                label: const Text('Write Review', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF98259A),
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                  elevation: 0,
+                                ),
+                              );
+                            }
+                            return InkWell(
+                              onTap: () {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'You can only review this product after you have borrowed it.',
+                                    ),
+                                  ),
+                                );
+                              },
+                              borderRadius: BorderRadius.circular(10),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: Colors.grey.shade200,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.lock_outline, size: 14, color: Colors.grey.shade700),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      'Borrow to Review',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.grey.shade700,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
                         ),
                     ],
                   ),

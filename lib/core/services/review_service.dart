@@ -5,8 +5,104 @@ class ReviewService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseAuth _auth = FirebaseAuth.instance;
 
+  /// Pure eligibility check: returns true only if [convoData] represents a
+  /// non-appraisal rental of [itemId] where [userId] is the borrower (not owner)
+  /// and the item has actually been handed off / received or completed
+  /// (never denied, cancelled, or refunded).
+  static bool isEligibleBorrowedConversation(
+    Map<String, dynamic> convoData, {
+    required String userId,
+    required String itemId,
+  }) {
+    if (userId.isEmpty || itemId.isEmpty) return false;
+    if (convoData['conversationType'] == 'appraisal') return false;
+
+    final convoItemId = (convoData['itemId'] ?? '').toString().trim();
+    if (convoItemId != itemId.trim()) return false;
+
+    final ownerId =
+        (convoData['itemOwnerId'] ?? convoData['ownerId'] ?? '').toString();
+    if (ownerId == userId) return false;
+
+    final borrowerId = (convoData['borrowerId'] ?? '').toString();
+    final participants =
+        (convoData['participants'] as List<dynamic>?)
+            ?.map((e) => e.toString())
+            .toList() ??
+        const <String>[];
+    final isBorrower =
+        borrowerId == userId ||
+        (borrowerId.isEmpty && participants.contains(userId));
+    if (!isBorrower) return false;
+
+    if (convoData['denied'] == true ||
+        convoData['cancelled'] == true ||
+        convoData['escrowStatus'] == 'refunded') {
+      return false;
+    }
+
+    final hasReceivedOrCompleted =
+        convoData['isReceived'] == true ||
+        convoData['isPaid'] == true ||
+        convoData['isReturned'] == true ||
+        convoData['isReturnConfirmed'] == true ||
+        convoData['isSettled'] == true ||
+        convoData['escrowStatus'] == 'settled';
+
+    return hasReceivedOrCompleted;
+  }
+
+  /// Checks Firestore to verify whether [userId] has borrowed [itemId].
+  Future<bool> hasUserBorrowedItem({
+    required String userId,
+    required String itemId,
+  }) async {
+    if (userId.isEmpty || itemId.isEmpty) return false;
+    final convosSnap = await _firestore
+        .collection('conversations')
+        .where('participants', arrayContains: userId)
+        .get();
+
+    for (final doc in convosSnap.docs) {
+      if (isEligibleBorrowedConversation(
+        doc.data(),
+        userId: userId,
+        itemId: itemId,
+      )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Streams real-time borrow eligibility for [userId] on [itemId].
+  Stream<bool> watchHasBorrowedItem({
+    required String userId,
+    required String itemId,
+  }) {
+    if (userId.isEmpty || itemId.isEmpty) {
+      return Stream<bool>.value(false);
+    }
+    return _firestore
+        .collection('conversations')
+        .where('participants', arrayContains: userId)
+        .snapshots()
+        .map((snap) {
+      for (final doc in snap.docs) {
+        if (isEligibleBorrowedConversation(
+          doc.data(),
+          userId: userId,
+          itemId: itemId,
+        )) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
   /// Submit a review for an item or a user.
-  /// Automatically re-calculates the average rating and review count in Firestore.
+  /// Automatically re-calculates the average rating and review count server-side.
   Future<void> submitReview({
     required String revieweeId,
     String? itemId,
@@ -22,6 +118,18 @@ class ReviewService {
 
     if (currentUser.uid == revieweeId) {
       throw Exception('You cannot review your own listing or profile.');
+    }
+
+    if (itemId != null && itemId.isNotEmpty) {
+      final hasBorrowed = await hasUserBorrowedItem(
+        userId: currentUser.uid,
+        itemId: itemId,
+      );
+      if (!hasBorrowed) {
+        throw Exception(
+          'You can only review a product after you have borrowed it.',
+        );
+      }
     }
 
     final double validRating = rating.clamp(1.0, 5.0);
