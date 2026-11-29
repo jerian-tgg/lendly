@@ -1816,8 +1816,9 @@ exports.seedAdminWallet = functions.https.onCall(
         }
       });
 
-      // Reconcile any completed rentals that were not yet settled
+      // 1. Reconcile any completed rentals that were not yet settled
       let reconciledCount = 0;
+      let backfilledCount = 0;
       try {
         const convosSnap = await db
             .collection("conversations")
@@ -1841,6 +1842,207 @@ exports.seedAdminWallet = functions.https.onCall(
             });
           }
         }
+
+        // 2. Backfill deterministic Admin Ledger records for held/settled
+        //    rentals and sync admin wallet totals server-side
+        const refreshedSnap = await db.collection("conversations").get();
+        let computedCommission = 0.0;
+        let computedPayouts = 0.0;
+        const nowTs = admin.firestore.FieldValue.serverTimestamp();
+
+        for (const doc of refreshedSnap.docs) {
+          const d = doc.data();
+          if (d.conversationType === "appraisal") continue;
+
+          const convoId = doc.id;
+          const isSettled = d.isSettled === true ||
+            d.escrowStatus === "settled";
+          const isHeld = d.escrowStatus === "held";
+          if (!isSettled && !isHeld) continue;
+
+          const total = Number(d.escrowAmount || d.totalPrice || 0);
+          if (total <= 0) continue;
+
+          const itemId = d.itemId || "";
+          const itemName = d.itemName || "Rental Item";
+          const lenderId = d.itemOwnerId || d.ownerId || "";
+          const borrowerId = d.borrowerId || "";
+          const holdId = `hold_${convoId}`;
+
+          if (isHeld) {
+            const holdTs = d.acceptedAt || d.lastUpdated || nowTs;
+            const holdRec = {
+              id: holdId,
+              type: "escrow_hold",
+              amount: total,
+              grossAmount: total,
+              referenceId: convoId,
+              rentalId: convoId,
+              itemId: itemId,
+              itemName: itemName,
+              borrowerId: borrowerId,
+              lenderId: lenderId,
+              description: `Escrow Hold locked for ${itemName} ` +
+                `(₱${total.toFixed(2)} ORC)`,
+              status: "held",
+              createdAt: holdTs,
+              timestamp: holdTs,
+            };
+            await Promise.all([
+              walletRef.collection("transactions").doc(holdId)
+                  .set(holdRec, {merge: true}),
+              walletRef.collection("wallet_logs").doc(holdId)
+                  .set(holdRec, {merge: true}),
+              legacyRef.collection("ledger").doc(holdId)
+                  .set(holdRec, {merge: true}),
+            ]);
+            backfilledCount++;
+            continue;
+          }
+
+          const fee = typeof d.adminCommission === "number" ?
+            d.adminCommission :
+            Math.round(total * 0.10 * 100) / 100;
+          const payout = typeof d.lenderEarnings === "number" ?
+            d.lenderEarnings :
+            Math.round((total - fee) * 100) / 100;
+
+          computedCommission =
+            Math.round((computedCommission + fee) * 100) / 100;
+          computedPayouts =
+            Math.round((computedPayouts + payout) * 100) / 100;
+
+          const settledTs = d.settledAt || d.returnConfirmedAt ||
+            d.lastUpdated || nowTs;
+          const payoutId = `payout_${convoId}`;
+          const feeId = `fee_${convoId}`;
+
+          const holdRec = {
+            id: holdId,
+            type: "escrow_hold",
+            amount: total,
+            grossAmount: total,
+            referenceId: convoId,
+            rentalId: convoId,
+            itemId: itemId,
+            itemName: itemName,
+            borrowerId: borrowerId,
+            lenderId: lenderId,
+            description: `Escrow Hold settled for ${itemName} ` +
+              `(₱${total.toFixed(2)} ORC)`,
+            status: "settled",
+            createdAt: d.acceptedAt || settledTs,
+            timestamp: d.acceptedAt || settledTs,
+            settledAt: settledTs,
+          };
+          const payoutRec = {
+            id: payoutId,
+            type: "lender_payout",
+            amount: payout,
+            grossAmount: total,
+            commissionAmount: fee,
+            referenceId: convoId,
+            rentalId: convoId,
+            itemId: itemId,
+            itemName: itemName,
+            borrowerId: borrowerId,
+            lenderId: lenderId,
+            description: `90% Lender Payout for ${itemName} ` +
+              `(₱${payout.toFixed(2)} ORC transferred to lender)`,
+            status: "completed",
+            createdAt: settledTs,
+            timestamp: settledTs,
+          };
+          const feeRec = {
+            id: feeId,
+            type: "service_fee",
+            amount: fee,
+            grossAmount: total,
+            payoutAmount: payout,
+            referenceId: convoId,
+            rentalId: convoId,
+            itemId: itemId,
+            itemName: itemName,
+            borrowerId: borrowerId,
+            lenderId: lenderId,
+            description: `10% Platform Commission from ${itemName} ` +
+              `(₱${fee.toFixed(2)} ORC of ₱${total.toFixed(2)} ORC)`,
+            status: "completed",
+            createdAt: settledTs,
+            timestamp: settledTs,
+          };
+
+          await Promise.all([
+            walletRef.collection("transactions").doc(holdId)
+                .set(holdRec, {merge: true}),
+            walletRef.collection("transactions").doc(payoutId)
+                .set(payoutRec, {merge: true}),
+            walletRef.collection("transactions").doc(feeId)
+                .set(feeRec, {merge: true}),
+            walletRef.collection("wallet_logs").doc(holdId)
+                .set(holdRec, {merge: true}),
+            walletRef.collection("wallet_logs").doc(payoutId)
+                .set(payoutRec, {merge: true}),
+            walletRef.collection("wallet_logs").doc(feeId)
+                .set(feeRec, {merge: true}),
+            legacyRef.collection("ledger").doc(holdId)
+                .set(holdRec, {merge: true}),
+            legacyRef.collection("ledger").doc(payoutId)
+                .set(payoutRec, {merge: true}),
+            legacyRef.collection("ledger").doc(feeId)
+                .set(feeRec, {merge: true}),
+            legacyRef.collection("commissions").doc(convoId).set({
+              rentalId: convoId,
+              itemId: itemId,
+              itemName: itemName,
+              amount: fee,
+              payoutAmount: payout,
+              grossAmount: total,
+              lenderId: lenderId,
+              borrowerId: borrowerId,
+              status: "completed",
+              timestamp: settledTs,
+            }, {merge: true}),
+          ]);
+          backfilledCount++;
+        }
+
+        // 3. Atomically sync admin wallet totals (all reads before writes)
+        await db.runTransaction(async (t) => {
+          const adminSnap = await t.get(walletRef);
+          const currentBal = adminSnap.exists ?
+            Number(adminSnap.data().balance || 0) : 0.0;
+          const targetBal = Math.max(currentBal, computedCommission);
+          const syncTs = admin.firestore.FieldValue.serverTimestamp();
+
+          t.set(walletRef, {
+            balance: targetBal,
+            availableBalance: targetBal,
+            totalFeesCollected: targetBal,
+            totalCommission: targetBal,
+            totalPayoutsProcessed: computedPayouts,
+            role: "admin",
+            email: adminEmail,
+            updatedAt: syncTs,
+          }, {merge: true});
+
+          t.set(legacyRef, {
+            balance: targetBal,
+            totalCommission: targetBal,
+            totalFeesCollected: targetBal,
+            totalPayoutsProcessed: computedPayouts,
+            updatedAt: syncTs,
+          }, {merge: true});
+
+          t.set(userRef, {
+            email: adminEmail,
+            role: "admin",
+            isAdmin: true,
+            balance: targetBal,
+            totalFeesCollected: targetBal,
+            updatedAt: syncTs,
+          }, {merge: true});
+        });
       } catch (err) {
         console.error("Error reconciling unsettled rentals:", err);
       }
@@ -1848,6 +2050,7 @@ exports.seedAdminWallet = functions.https.onCall(
       return {
         success: true,
         reconciledCount,
+        backfilledCount,
         message: "Admin account and wallet seeded and reconciled.",
       };
     },

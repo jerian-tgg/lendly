@@ -1857,9 +1857,9 @@ class _ItemDetailScreenState extends State<ItemDetailScreen> {
                   const SizedBox(height: 20),
 
                   // Owner Information Card (Tapping opens Lender Profile!)
-                  FutureBuilder<DocumentSnapshot>(
-                    future: ownerId.isNotEmpty
-                        ? FirebaseFirestore.instance.collection('users').doc(ownerId).get()
+                  StreamBuilder<DocumentSnapshot>(
+                    stream: ownerId.isNotEmpty
+                        ? FirebaseFirestore.instance.collection('users').doc(ownerId).snapshots()
                         : null,
                     builder: (context, snapshot) {
                       String? photoUrl;

@@ -72,6 +72,11 @@ class _AdminLoginPageState extends State<AdminLoginPage> {
         }
       }
 
+      // Force-refresh ID token so { admin: true } custom claims take effect immediately
+      try {
+        await FirebaseAuth.instance.currentUser?.getIdToken(true);
+      } catch (_) {}
+
       // Ensure admin wallet and user documents are seeded
       try {
         await WalletRepository().seedAdminWallet();

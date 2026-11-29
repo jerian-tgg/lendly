@@ -1,6 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:lendly/core/services/trust_score_service.dart';
 
 class ReviewService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
@@ -89,26 +88,12 @@ class ReviewService {
 
     await reviewRef.set(reviewData, SetOptions(merge: true));
 
-    // 1. Update item rating and count (server-side onReviewWrite is authoritative;
-    // client update is best-effort for owners/admins so reviewers never hit permission-denied)
-    if (itemId != null && itemId.isNotEmpty) {
-      try {
-        await recomputeItemRating(itemId);
-      } catch (_) {}
-    }
-
-    // 2. Update user rating and trust score (authoritatively computed server-side by onReviewWrite)
-    if (revieweeId.isNotEmpty) {
-      try {
-        await recomputeUserRating(revieweeId);
-      } catch (_) {}
-      TrustScoreService()
-          .recalculateTrustScore(userId: revieweeId)
-          .catchError((_) => null);
-    }
+    // Aggregate ratings (`rating`, `reviewCount`) on `items/{itemId}` and
+    // `users/{revieweeId}` plus `trustScore`/`trustScoreStats` are computed
+    // authoritatively server-side by the `onReviewWrite` Cloud Function trigger.
   }
 
-  /// Delete a review and re-compute aggregates
+  /// Delete a review and let the server-side `onReviewWrite` trigger re-compute aggregates.
   Future<void> deleteReview({
     required String reviewId,
     required String revieweeId,
@@ -126,20 +111,6 @@ class ReviewService {
     }
 
     await _firestore.collection('reviews').doc(reviewId).delete();
-
-    if (itemId != null && itemId.isNotEmpty) {
-      try {
-        await recomputeItemRating(itemId);
-      } catch (_) {}
-    }
-    if (revieweeId.isNotEmpty) {
-      try {
-        await recomputeUserRating(revieweeId);
-      } catch (_) {}
-      TrustScoreService()
-          .recalculateTrustScore(userId: revieweeId)
-          .catchError((_) => null);
-    }
   }
 
   /// Re-computes and saves real average rating and reviewCount for an item in items/{itemId}

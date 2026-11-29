@@ -516,4 +516,62 @@ describe("Firestore Security Rules", () => {
           appraisalStatus: "certified",
         }));
       });
+
+  it("allows regular users to submit/read reviews and violation reports",
+      async () => {
+        const aliceDb = testEnv.authenticatedContext("alice", {
+          email: "alice@example.com",
+          email_verified: true,
+        }).firestore();
+
+        // Submit and delete a review on another user's item
+        await assertSucceeds(setDoc(doc(aliceDb, "reviews", "rev_1"), {
+          reviewId: "rev_1",
+          reviewerId: "alice",
+          revieweeId: "bob",
+          itemId: "item_1",
+          rating: 5,
+          comment: "Great camera!",
+        }));
+        await assertSucceeds(getDocs(query(
+            collection(aliceDb, "reviews"),
+            where("itemId", "==", "item_1"),
+        )));
+        await assertSucceeds(deleteDoc(doc(aliceDb, "reviews", "rev_1")));
+
+        // Submit a violation report against another user / item
+        await assertSucceeds(setDoc(doc(aliceDb, "reports", "rep_1"), {
+          reporterId: "alice",
+          targetId: "item_1",
+          targetType: "item",
+          reason: "Damaged/misrepresented item",
+          status: "pending",
+        }));
+
+        // Admin can execute full report moderation workflow:
+        // delete reported item, apply trustScorePenalty, mark report reviewed
+        const adminDb = testEnv.authenticatedContext("admin_uid", {
+          admin: true,
+          email: "admin-portal@lendly.internal",
+          email_verified: true,
+        }).firestore();
+
+        await assertSucceeds(deleteDoc(doc(adminDb, "items", "item_1")));
+        await assertSucceeds(setDoc(doc(adminDb, "users", "bob"), {
+          trustScore: 65,
+          trustScorePenalty: 15,
+          confirmedReportViolations: 1,
+        }, {merge: true}));
+        await assertSucceeds(updateDoc(doc(adminDb, "reports", "rep_1"), {
+          status: "reviewed",
+          moderationApplied: true,
+          listingRemoved: true,
+        }));
+
+        // Non-admin cannot delete another user's item or penalize trustScore
+        await assertFails(setDoc(doc(aliceDb, "users", "bob"), {
+          trustScore: 0,
+          trustScorePenalty: 50,
+        }, {merge: true}));
+      });
 });
