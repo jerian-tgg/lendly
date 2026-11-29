@@ -1,6 +1,7 @@
 /**
- * Standalone provisioning script for Admin Account & Wallet:
- * palenciajerjer28@gmail.com
+ * Standalone provisioning script for Admin Accounts & Wallet.
+ * Sets Firebase Authentication custom claims `{ admin: true }` and
+ * initializes the admin Firestore user and wallet documents.
  *
  * Run with: node seed_admin.js
  */
@@ -14,39 +15,74 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 const auth = admin.auth();
 
-const ADMIN_EMAIL = "palenciajerjer28@gmail.com";
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || "palenciajerjer28@gmail.com";
+const ADMIN_PORTAL_EMAIL =
+  process.env.ADMIN_PORTAL_EMAIL || "admin-portal@lendly.internal";
 // Meets Firebase Auth 6+ char rule
-const DEFAULT_AUTH_PASSWORD = "Lendly@Admin2024!";
+const DEFAULT_AUTH_PASSWORD =
+  process.env.ADMIN_DEFAULT_PASSWORD || "Lendly@Admin2024!";
 
 /**
- * Seeds the admin account, Firestore user, and dedicated wallet.
- * @return {Promise<void>}
+ * Ensures a Firebase Auth user exists for the given admin email,
+ * marks the email verified, and assigns `{ admin: true }` custom claims.
+ * @param {string} email Admin email address
+ * @param {string} displayName Display name for Auth profile
+ * @return {Promise<admin.auth.UserRecord|null>}
  */
-async function seedAdmin() {
-  console.log(
-      `[Seed] Provisioning Admin account & wallet for: ${ADMIN_EMAIL}...`,
-  );
-
-  // 1. Firebase Auth user
-  let userRecord;
+async function ensureAdminAuthUser(email, displayName) {
+  let userRecord = null;
   try {
-    userRecord = await auth.getUserByEmail(ADMIN_EMAIL);
+    userRecord = await auth.getUserByEmail(email);
     console.log(`[Seed] Firebase Auth user already exists: ${userRecord.uid}`);
+    if (!userRecord.emailVerified) {
+      userRecord = await auth.updateUser(userRecord.uid, {emailVerified: true});
+    }
   } catch (err) {
     if (err.code === "auth/user-not-found") {
       userRecord = await auth.createUser({
-        email: ADMIN_EMAIL,
+        email: email,
         password: DEFAULT_AUTH_PASSWORD,
-        displayName: "Lendly Admin",
+        displayName: displayName,
         emailVerified: true,
       });
       console.log(`[Seed] Created Firebase Auth user: ${userRecord.uid}`);
     } else {
-      console.warn(`[Seed] Auth lookup notice: ${err.message}`);
+      console.warn(`[Seed] Auth lookup notice (${email}): ${err.message}`);
     }
   }
 
-  // 2. Firestore User Document: users/palenciajerjer28@gmail.com
+  if (userRecord && userRecord.uid) {
+    await auth.setCustomUserClaims(userRecord.uid, {admin: true});
+    console.log(
+        `[Seed] Set custom claims { admin: true } for ${email} ` +
+        `(${userRecord.uid})`,
+    );
+  }
+
+  return userRecord;
+}
+
+/**
+ * Seeds admin accounts, custom claims, Firestore user, and dedicated wallet.
+ * @return {Promise<void>}
+ */
+async function seedAdmin() {
+  console.log(
+      `[Seed] Provisioning Admin accounts & wallet for: ` +
+      `${ADMIN_PORTAL_EMAIL} / ${ADMIN_EMAIL}...`,
+  );
+
+  // 1. Firebase Auth users with { admin: true } custom claims
+  const portalUser = await ensureAdminAuthUser(
+      ADMIN_PORTAL_EMAIL,
+      "Lendly Admin Portal",
+  );
+  const userRecord = await ensureAdminAuthUser(
+      ADMIN_EMAIL,
+      "Lendly Admin",
+  );
+
+  // 2. Firestore User Document: users/{ADMIN_EMAIL}
   const userRef = db.collection("users").doc(ADMIN_EMAIL);
   const userDoc = await userRef.get();
   if (!userDoc.exists) {
@@ -72,10 +108,9 @@ async function seedAdmin() {
     console.log(`[Seed] Updated role: "admin" on users/${ADMIN_EMAIL}`);
   }
 
-  // If userRecord exists, also ensure users/{uid} is mirrored
+  // Ensure users/{uid} mirrors admin metadata for each Auth user
   if (userRecord && userRecord.uid) {
-    const uidRef = db.collection("users").doc(userRecord.uid);
-    await uidRef.set({
+    await db.collection("users").doc(userRecord.uid).set({
       email: ADMIN_EMAIL,
       displayName: "Lendly Admin",
       role: "admin",
@@ -84,7 +119,18 @@ async function seedAdmin() {
     }, {merge: true});
   }
 
-  // 3. Firestore Wallet Document: wallets/palenciajerjer28@gmail.com
+  if (portalUser && portalUser.uid) {
+    await db.collection("users").doc(portalUser.uid).set({
+      email: ADMIN_PORTAL_EMAIL,
+      displayName: "Lendly Admin Portal",
+      role: "admin",
+      isAdmin: true,
+      isVerified: true,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    }, {merge: true});
+  }
+
+  // 3. Firestore Wallet Document: wallets/{ADMIN_EMAIL}
   const walletRef = db.collection("wallets").doc(ADMIN_EMAIL);
   const walletDoc = await walletRef.get();
   if (!walletDoc.exists) {
@@ -119,14 +165,11 @@ async function seedAdmin() {
   }
 
   console.log("[Seed] Completed successfully! Credentials mapping:");
-  console.log(`       UI Login: ${ADMIN_EMAIL} / admin`);
-  console.log(
-      `       Firebase Auth: ${ADMIN_EMAIL} / ${DEFAULT_AUTH_PASSWORD}`,
-  );
+  console.log(`       Admin Portal Auth: ${ADMIN_PORTAL_EMAIL}`);
+  console.log(`       Admin Wallet Auth: ${ADMIN_EMAIL}`);
 }
 
 seedAdmin().catch((err) => {
   console.error("[Seed] Error provisioning admin:", err);
   process.exit(1);
 });
-

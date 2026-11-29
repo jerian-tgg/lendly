@@ -13,6 +13,24 @@ const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
 // Workflow ID for Didit KYC ("Free KYC")
 const DIDIT_WORKFLOW_ID = "99c79fd1-9b53-4c2d-a1b7-341b4a893c3b";
 
+/**
+ * Returns true if the callable context belongs to an authorized administrator.
+ * Prefers Firebase Auth custom claim `admin === true`, with verified prototype
+ * admin email fallback (personal Gmail and legacy lendly emails excluded).
+ * @param {object} context Firebase callable context
+ * @return {boolean}
+ */
+function isAdminContext(context) {
+  if (!context || !context.auth) return false;
+  const token = context.auth.token || {};
+  if (token.admin === true) return true;
+  const email = (token.email || "").toLowerCase();
+  return token.email_verified === true && (
+    email === "admin-portal@lendly.internal" ||
+    email === "admin@orchid.com"
+  );
+}
+
 exports.createPaymentIntent = functions.https.onCall(
     async (data, context) => {
       const amount = data.amount;
@@ -686,9 +704,7 @@ exports.recalculateTrustScore = functions.https.onCall(
 
       let targetUserId = context.auth.uid;
       if (data && data.userId) {
-        const callerEmail = context.auth.token.email || "";
-        const adminCheck = callerEmail === "admin-portal@lendly.internal" ||
-          callerEmail === "palenciajerjer28@gmail.com";
+        const adminCheck = isAdminContext(context);
         if (data.userId !== context.auth.uid && !adminCheck) {
           throw new functions.https.HttpsError(
               "permission-denied",
@@ -893,6 +909,7 @@ async function settleEscrowTransaction(
 
   t.set(db.collection("users").doc(lenderId), {
     balance: newLenderAvailable,
+    updatedAt: nowTs,
   }, {merge: true});
 
   const lenderTxRef = lenderWalletRef
@@ -965,6 +982,11 @@ async function settleEscrowTransaction(
   };
   t.set(
       adminDedicatedWalletRef.collection("transactions").doc(holdId),
+      holdRecord,
+      {merge: true},
+  );
+  t.set(
+      adminDedicatedWalletRef.collection("wallet_logs").doc(holdId),
       holdRecord,
       {merge: true},
   );
@@ -1135,6 +1157,7 @@ async function refundEscrowTransaction(
 
     t.set(db.collection("users").doc(borrowerId), {
       balance: newAvailable,
+      updatedAt: nowTs,
     }, {merge: true});
 
     const txRef = borrowerWalletRef
@@ -1169,6 +1192,11 @@ async function refundEscrowTransaction(
         {merge: true},
     );
     t.set(
+        adminDedicatedWalletRef.collection("wallet_logs").doc(holdId),
+        holdUpdate,
+        {merge: true},
+    );
+    t.set(
         adminWalletRef.collection("ledger").doc(holdId),
         holdUpdate,
         {merge: true},
@@ -1193,6 +1221,11 @@ async function refundEscrowTransaction(
     };
     t.set(
         adminDedicatedWalletRef.collection("transactions").doc(refundId),
+        refundRecord,
+        {merge: true},
+    );
+    t.set(
+        adminDedicatedWalletRef.collection("wallet_logs").doc(refundId),
         refundRecord,
         {merge: true},
     );
@@ -1341,6 +1374,7 @@ exports.acceptRentalRequest = functions.https.onCall(
 
           t.set(db.collection("users").doc(borrowerId), {
             balance: newAvailable,
+            updatedAt: nowTs,
           }, {merge: true});
 
           const txRef = borrowerWalletRef
@@ -1458,9 +1492,7 @@ exports.cancelOrRefundRental = functions.https.onCall(
           convoData.itemOwnerId === uid ||
           convoData.ownerId === uid;
 
-        const callerEmail = context.auth.token.email || "";
-        const isAdminUser = callerEmail === "admin-portal@lendly.internal" ||
-          callerEmail === "palenciajerjer28@gmail.com";
+        const isAdminUser = isAdminContext(context);
 
         if (!isParticipant && !isAdminUser) {
           throw new functions.https.HttpsError(
@@ -1527,9 +1559,7 @@ exports.completeRental = functions.https.onCall(
         const isParticipant = (convoData.participants || []).includes(uid) ||
           uid === lenderId ||
           uid === borrowerId;
-        const callerEmail = context.auth.token.email || "";
-        const isAdminUser = callerEmail === "admin-portal@lendly.internal" ||
-          callerEmail === "palenciajerjer28@gmail.com";
+        const isAdminUser = isAdminContext(context);
 
         if (!isParticipant && !isAdminUser) {
           throw new functions.https.HttpsError(
@@ -1669,50 +1699,71 @@ exports.onReviewWrite = functions.firestore
  * reconcile any completed rentals whose escrow settlement had not run.
  */
 exports.seedAdminWallet = functions.https.onCall(
-    async () => {
+    async (data, context) => {
+      if (!context.auth) {
+        throw new functions.https.HttpsError(
+            "unauthenticated",
+            "Must be logged in to seed or reconcile the admin wallet.",
+        );
+      }
+      if (!isAdminContext(context)) {
+        throw new functions.https.HttpsError(
+            "permission-denied",
+            "Only administrators can seed or reconcile the admin wallet.",
+        );
+      }
+
       const db = admin.firestore();
       const adminEmail = "palenciajerjer28@gmail.com";
 
       const walletRef = db.collection("wallets").doc(adminEmail);
-      const walletSnap = await walletRef.get();
-      if (!walletSnap.exists) {
-        await walletRef.set({
-          balance: 0.0,
-          availableBalance: 0.0,
-          totalFeesCollected: 0.0,
-          totalCommission: 0.0,
-          totalPayoutsProcessed: 0.0,
-          role: "admin",
-          email: adminEmail,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-      }
-
       const userRef = db.collection("users").doc(adminEmail);
-      const userSnap = await userRef.get();
-      if (!userSnap.exists) {
-        await userRef.set({
-          email: adminEmail,
-          role: "admin",
-          isAdmin: true,
-          balance: 0.0,
-          totalFeesCollected: 0.0,
-          displayName: "System Admin",
-          joinedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-      }
-
       const legacyRef = db.collection("admin_wallet").doc("main");
-      const legacySnap = await legacyRef.get();
-      if (!legacySnap.exists) {
-        await legacyRef.set({
-          balance: 0.0,
-          totalCommission: 0.0,
-          totalPayoutsProcessed: 0.0,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-      }
+
+      // Atomically seed missing admin wallet/user documents (all reads first)
+      await db.runTransaction(async (t) => {
+        const [walletSnap, userSnap, legacySnap] = await Promise.all([
+          t.get(walletRef),
+          t.get(userRef),
+          t.get(legacyRef),
+        ]);
+        const nowTs = admin.firestore.FieldValue.serverTimestamp();
+
+        if (!walletSnap.exists) {
+          t.set(walletRef, {
+            balance: 0.0,
+            availableBalance: 0.0,
+            totalFeesCollected: 0.0,
+            totalCommission: 0.0,
+            totalPayoutsProcessed: 0.0,
+            role: "admin",
+            email: adminEmail,
+            updatedAt: nowTs,
+          });
+        }
+
+        if (!userSnap.exists) {
+          t.set(userRef, {
+            email: adminEmail,
+            role: "admin",
+            isAdmin: true,
+            balance: 0.0,
+            totalFeesCollected: 0.0,
+            displayName: "System Admin",
+            joinedAt: nowTs,
+            updatedAt: nowTs,
+          });
+        }
+
+        if (!legacySnap.exists) {
+          t.set(legacyRef, {
+            balance: 0.0,
+            totalCommission: 0.0,
+            totalPayoutsProcessed: 0.0,
+            updatedAt: nowTs,
+          });
+        }
+      });
 
       // Reconcile any completed rentals that were not yet settled
       let reconciledCount = 0;

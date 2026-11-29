@@ -21,7 +21,7 @@ class _AdminWalletSummaryCardState extends State<AdminWalletSummaryCard> {
   @override
   void initState() {
     super.initState();
-    WalletRepository().reconcileRentalsAndAdminLedger();
+    WalletRepository().reconcileRentalsAndAdminLedger().catchError((_) {});
   }
 
   String _formatAmount(num amount) {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:lendly/features/admin/presentation/widgets/admin_ledger_transaction_card.dart';
 import 'package:lendly/features/wallet/data/repositories/wallet_repository.dart';
 
@@ -46,6 +47,16 @@ class _AdminWalletPageState extends State<AdminWalletPage> {
     setState(() => _reconciling = true);
     try {
       await _walletRepository.reconcileRentalsAndAdminLedger();
+    } on FirebaseFunctionsException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.message ?? 'Failed to reconcile admin ledger.'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    } catch (_) {
     } finally {
       if (mounted) {
         setState(() => _reconciling = false);

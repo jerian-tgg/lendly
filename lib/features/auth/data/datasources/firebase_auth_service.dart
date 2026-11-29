@@ -141,8 +141,10 @@ class FirebaseAuthService {
           // ── Account ──
           'photoURL': '',
           'isVerified': isSystemAdmin,
-          'isAdmin': isSystemAdmin,
-          'role': isSystemAdmin ? 'admin' : 'user',
+          if (isSystemAdmin) ...{
+            'isAdmin': true,
+            'role': 'admin',
+          },
           'isAppraiser': false,
           'isBusiness': false,
           'accountType': 'standard',

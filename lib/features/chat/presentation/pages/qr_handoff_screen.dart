@@ -13,6 +13,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:lendly/features/wallet/data/repositories/wallet_repository.dart';
@@ -241,6 +242,9 @@ class _QrHandoffScreenState extends State<QrHandoffScreen>
 
       // Automatic exit and return back to messaging!
       _exitWithSuccess();
+    } on FirebaseFunctionsException catch (e) {
+      _fail(e.message ?? 'Failed to settle rental escrow. Please try again.');
+      _scanTabKey.currentState?.resumeScanner();
     } catch (e) {
       _fail('Invalid QR code. Please try again.');
       _scanTabKey.currentState?.resumeScanner();

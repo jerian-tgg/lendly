@@ -851,6 +851,9 @@ class _ChatScreenState extends State<ChatScreen> {
           _isSettlingEscrow = true;
           WalletRepository()
               .completeRental(widget.convoId)
+              .catchError((e) {
+                debugPrint('Escrow settlement error: $e');
+              })
               .whenComplete(() => _isSettlingEscrow = false);
         }
 

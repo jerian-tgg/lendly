@@ -20,13 +20,13 @@
 - **Idempotent Webhook Fulfillment:** The `stripeWebhook` HTTPS endpoint verifies Stripe signatures (`STRIPE_WEBHOOK_SECRET`), deduplicates incoming events (`checkout.session.completed`, `payment_intent.succeeded`) in `stripe_events/{eventId}`, and atomically increments `wallets/{userId}.availableBalance` while recording a `cash_in` ledger entry.
 
 ### 2. Automated Escrow Release Mechanism
-Orchid enforces a state-driven rental pipeline inside Firestore (`conversations/{convoId}`) backed by atomic transactions in `functions/index.js` and `WalletRepository`:
-1. **Request & Escrow Lock (`acceptRentalRequest`):** When a lender approves a borrow request, the agreed rental total (`totalPrice` or `price × totalDays`) is atomically transferred from the borrower's `availableBalance` to `escrowBalance` (`escrowStatus: "held"`) and logged as an `escrow_hold` in both the borrower's wallet and the Admin Ledger.
+Orchid enforces a state-driven rental pipeline inside Firestore (`conversations/{convoId}`) backed strictly by server-side atomic transactions (`db.runTransaction`) in `functions/index.js`, with `WalletRepository` delegating exclusively to HTTPS Callable Cloud Functions (`wallets/*` and `admin_wallet/*` reject all direct client writes via `allow write: if false;`):
+1. **Request & Escrow Lock (`acceptRentalRequest`):** When a lender approves a borrow request, the agreed rental total (`totalPrice` or `price × totalDays`) is atomically transferred from the borrower's `availableBalance` to `escrowBalance` (`escrowStatus: "held"`) and logged as an `escrow_hold` in both the borrower's wallet and the Admin Ledger (`transactions`, `wallet_logs`, and `admin_wallet/main/ledger`).
 2. **Digital Contract & Physical Verification:** Both parties execute an electronic lending agreement (`ElectronicContractPage` / `ContractService`, compliant with Philippine **RA 8792**) with PDF generation and Firebase Storage archival, followed by mutual in-person QR code scanning (`QrHandoffScreen`) to confirm **Handoff** (`isPaid`, `isReceived`) and **Return** (`isReturned`, `isReturnConfirmed`).
-3. **Automated 90% / 10% Settlement:** Return confirmation triggers `completeRental` (and the `onConversationStatusChange` Firestore trigger / `WalletRepository.settleEscrowInFirestore` verification), atomically releasing escrow:
+3. **Automated 90% / 10% Settlement:** Return confirmation invokes `completeRental` (with `onConversationStatusChange` Firestore trigger backup), atomically releasing escrow server-side and surfacing any `FirebaseFunctionsException` cleanly to the UI:
    - **90%** is credited to the lender's `availableBalance` (`rental_earning` / `lender_payout`).
-   - **10%** platform service fee is credited to the Admin Wallet (`service_fee`).
-4. **Automated Refunds (`cancelOrRefundRental`):** If an approved rental is denied or cancelled prior to completion, `refundEscrowTransaction` atomically returns 100% of the held ORC back to the borrower's `availableBalance` (`rental_refund` / `escrow_refund`).
+   - **10%** platform service fee is credited to the Admin Wallet (`service_fee` / `commissions`).
+4. **Automated Refunds (`cancelOrRefundRental`):** If an approved rental is denied or cancelled prior to completion, `refundEscrowTransaction` atomically returns 100% of the held ORC back to the borrower's `availableBalance` (`rental_refund` / `escrow_refund`) and updates the Admin Ledger.
 
 ### 3. Bayesian-Adjusted Trust Score System
 To prevent rating manipulation and protect new community members, Trust Scores (`0–100`) are computed server-side by `computeTrustScore` (`functions/index.js`), guarded against client tampering by `firebase/firestore.rules`, and mirrored for UI breakdown and unit testing in `TrustScoreService` (`lib/core/services/trust_score_service.dart`) and `TrustScoreCard`:
@@ -57,7 +57,7 @@ Orchid enforces distinct operational capabilities across four user roles:
 - **Visitor (Guest):** Browse and search available marketplace items in read-only mode (`HomeScreen(isGuest: true)`).
 - **Standard User (Borrower / Lender):** Email/Password (with mandatory email verification) or Google Sign-In (`FirebaseAuthService`), Didit KYC identity & liveness verification (`DiditVerificationService`), listing management, real-time chat, RA 8792 contract signing, ORC Wallet transactions, reviews, and violation reporting (`ReportService`).
 - **Verified Appraiser:** KYC-verified user with an admin-approved business/permit application, unlocking `AppraisalDashboard` for specialty-matched item certifications.
-- **Administrator (`AdminLoginPage` & `AdminDashboardPage`):** Protected by Firestore `isAdmin()` rules and server-side email authorization, providing:
+- **Administrator (`AdminLoginPage` & `AdminDashboardPage`):** Protected by Firestore `isAdmin()` rules and Cloud Functions `isAdminContext()` preferring Firebase Auth custom claims (`admin: true`, assigned via `functions/seed_admin.js`) with verified prototype admin email fallback (`admin-portal@lendly.internal` / `admin@orchid.com`), providing:
   - **User Management (`AdminUserManagementPage`):** Search users, verify KYC status, and block/unblock accounts (`isBlocked`).
   - **Violation Reports (`AdminReportsPage`):** Triage `Pending`, `Reviewed`, and `Dismissed` user/item reports with uploaded photo/video evidence and admin notes.
   - **Appraiser Verification Queue (`AdminDashboardScreen`):** Inspect uploaded BIR/DTI/SEC/PRC permits (`DocumentViewerDialog`) and approve or reject applications with structured feedback.
@@ -75,11 +75,11 @@ Orchid enforces distinct operational capabilities across four user roles:
 | **Payments & Webhooks** | `flutter_stripe ^14.2.0` (mobile Payment Sheet), `stripe ^18.1.0` (Cloud Functions Checkout Sessions, PaymentIntents & `stripeWebhook`), `url_launcher ^6.3.2` |
 | **KYC & Media Storage** | Didit Verification API v3 (`DiditVerificationService`, `createDiditVerificationSession`, `getDiditVerificationSession`, `diditWebhook` HMAC-SHA256), Cloudinary REST API (`image_picker ^1.2.1`, `http ^1.6.0`) |
 | **Maps, QR & Contracts** | `flutter_map ^8.3.2`, `latlong2 ^0.10.1`, `geolocator ^14.1.2`, OpenStreetMap Nominatim, `qr_flutter ^4.1.0`, `mobile_scanner ^7.0.1`, `pdf ^3.11.1`, `printing ^5.13.2` |
-| **Tooling & Testing** | `flutter_test`, `flutter_lints ^6.0.0`, `dotenv ^16.5.0`, `eslint ^8.15.0`, `eslint-config-google ^0.14.0` |
+| **Tooling & Testing** | `flutter_test`, `flutter_lints ^6.0.0`, `@firebase/rules-unit-testing` (`node:test`), `dotenv ^16.5.0`, `eslint ^8.15.0`, `eslint-config-google ^0.14.0` |
 
 ### Architectural Pattern
 Orchid uses a **feature-first layered architecture** under `lib/features/`, separating domain entities/models, data sources/repositories, and presentation pages/widgets, supported by cross-cutting services and helpers in `lib/core/`:
-- **Client vs. Server Authority:** Critical financial mutations (Stripe cash-in crediting, escrow locks, 90%/10% settlement splits, refunds) and reputation calculations (`trustScore`, `trustScoreStats`) are implemented as transactional Cloud Functions (`functions/index.js`) and protected in `firebase/firestore.rules`, with idempotent client fallback/reconciliation in `WalletRepository` where applicable.
+- **Strict Server Authority (Security Hardened):** All financial mutations (Stripe cash-in crediting, escrow locks, 90%/10% settlement splits, refunds, admin ledger reconciliation) and reputation calculations (`trustScore`, `trustScoreStats`) execute exclusively server-side via Admin SDK transactions in Cloud Functions (`functions/index.js`). `firebase/firestore.rules` blocks all direct client writes to `wallets/*`, `admin_wallet/*`, `stripe_events/*`, and `didit_events/*`, prevents non-admins from tampering with privileged `users/*` fields (`balance`, `role`, `isAdmin`, `isBlocked`, `trustScore*`), and replaces permissive wildcard rules with explicit per-collection access controls.
 
 ---
 
@@ -89,9 +89,9 @@ Orchid uses a **feature-first layered architecture** under `lib/features/`, sepa
 > **Evaluator Quick-Access Credentials**
 > Use the administrative account below via the **Admin Portal** (accessible from `LoginPage` or `AdminLoginPage`) to inspect moderation queues, escrow ledgers, and verification workflows.
 
-| Role | Email / Identifier | Password | Key Capabilities to Test |
+| Role | UI Login / Identifier | Password / Auth Backing | Key Capabilities to Test |
 | :--- | :--- | :--- | :--- |
-| **Platform Admin** | `palenciajerjer28@gmail.com` | `[INSERT_ADMIN_PASSWORD]` | • **Appraiser Verification Queue:** Review BIR/business permits and approve/reject applicants (`AdminDashboardScreen`)<br>• **Escrow & Ledger Oversight:** Inspect active escrow holds, 90% lender payouts, 10% commissions, refunds, and run ledger sync (`AdminWalletPage`)<br>• **User Management:** Search accounts, audit KYC status, and block/unblock users (`AdminUserManagementPage`)<br>• **Dispute & Violation Resolution:** Review pending reports with evidence media and log admin notes (`AdminReportsPage`)<br>• **Trust Score Recalculation:** Authorized admin invocation of `recalculateTrustScore` for any `userId` (`functions/index.js`) |
+| **Platform Admin** | `admin` *(Admin Portal UI)*<br>Backed by Firebase Auth `admin-portal@lendly.internal` (`admin: true` claim) | `admin` *(Admin Portal UI)*<br>Firebase Auth seeded via `node functions/seed_admin.js` (default password overridable via `ADMIN_DEFAULT_PASSWORD`) | • **Appraiser Verification Queue:** Review BIR/business permits and approve/reject applicants (`AdminDashboardScreen`)<br>• **Escrow & Ledger Oversight:** Inspect active escrow holds, 90% lender payouts, 10% commissions, refunds, and run server-side ledger sync (`AdminWalletPage`)<br>• **User Management:** Search accounts, audit KYC status, and block/unblock users (`AdminUserManagementPage`)<br>• **Dispute & Violation Resolution:** Review pending reports with evidence media and log admin notes (`AdminReportsPage`)<br>• **Trust Score Recalculation:** Authorized admin invocation of `recalculateTrustScore` for any `userId` (`functions/index.js`) |
 | **Borrower (Standard User)** | `[INSERT_BORROWER_EMAIL]` | `[INSERT_BORROWER_PASSWORD]` | • Top up ORC Wallet via Stripe test cards, filter items by map pin & radius, request rentals, sign RA 8792 contracts, scan QR handoff/return, and submit reviews/reports |
 | **Lender / Appraiser** | `[INSERT_LENDER_EMAIL]` | `[INSERT_LENDER_PASSWORD]` | • List items, accept borrow requests (triggering borrower escrow lock), sign contracts, confirm returns (triggering 90%/10% settlement), and certify specialty items after QR meetup scan |
 
@@ -158,11 +158,12 @@ firebase deploy --only functions
 firebase emulators:start --only functions
 ```
 
-#### C. Admin Provisioning Script (Optional)
-To initialize the admin user record and dedicated ORC wallet in Firestore (`users/palenciajerjer28@gmail.com`, `wallets/palenciajerjer28@gmail.com`, and `admin_wallet/main`), run with Firebase Admin credentials configured:
+#### C. Admin Provisioning Script (Required for Custom-Claim Admin Access)
+Run with Firebase Admin credentials configured to provision the admin Firebase Auth accounts (`admin-portal@lendly.internal` and the admin wallet account), mark emails verified, assign Firebase Auth custom claims `{ admin: true }`, and initialize the admin Firestore user and wallet documents (`wallets/...` and `admin_wallet/main`):
 ```bash
 node functions/seed_admin.js
 ```
+*(Optional env overrides: `ADMIN_PORTAL_EMAIL`, `ADMIN_EMAIL`, `ADMIN_DEFAULT_PASSWORD`.)*
 
 #### D. Client-Side Service Configuration
 Update the client configuration constants to match your sandbox accounts:
@@ -189,8 +190,14 @@ flutter run -d chrome
 # Build a release Android APK
 flutter build apk --release
 
-# Run the unit and widget test suite (13 test files in test/)
+# Run the Flutter unit and widget test suite
 flutter test
+
+# Lint Cloud Functions (ESLint)
+npm --prefix functions run lint
+
+# Run automated Firestore Security Rules tests against the local Firestore Emulator (requires Java 17+)
+firebase emulators:exec --only firestore "npm --prefix functions run test:rules"
 ```
 
 ---
@@ -201,15 +208,17 @@ flutter test
 lendly/
 ├── android/ & ios/ & web/ ...               # Native platform configs (Android app label: "Orchid", compile/targetSdk 36)
 ├── assets/                                  # Fonts (Roboto, Montserrat), icons, images, and Orchid brand logos
-├── firebase/                                # Firebase security & deployment definitions
-│   ├── firestore.rules                      # Role-based rules (protects trustScore, wallets, admin_wallet, stripe_events)
+├── firebase/                                # Canonical Firebase security & deployment definitions (referenced by root firebase.json)
+│   ├── firestore.rules                      # Hardened rules (custom-claim isAdmin(), locked users fields, server-only wallets/admin_wallet/webhooks)
 │   ├── firestore.indexes.json               # Composite index for violation reports (status + createdAt)
 │   └── storage.rules                        # Access rules for signed RA 8792 PDF contracts
 ├── functions/                               # Node.js 22 Firebase Cloud Functions
 │   ├── .env.example                         # Template for Stripe & Didit secrets
-│   ├── index.js                             # Stripe Cash-In/Webhook, Didit KYC, Escrow Engine, Trust Score triggers
-│   ├── package.json                         # Functions dependencies (stripe ^18.1.0, firebase-admin, firebase-functions)
-│   └── seed_admin.js                        # Standalone script to provision admin user & wallet documents
+│   ├── index.js                             # Stripe Cash-In/Webhook, Didit KYC, Atomic Escrow Engine, Trust Score triggers
+│   ├── package.json                         # Functions dependencies (stripe ^18.1.0, firebase-admin, firebase-functions, rules testing)
+│   ├── seed_admin.js                        # Standalone script to provision admin accounts, { admin: true } custom claims & wallets
+│   └── test/
+│       └── firestore.rules.test.js          # Automated @firebase/rules-unit-testing security rules verification suite
 ├── test/                                    # Unit & widget tests (trust_score_test.dart, orc_wallet_test.dart, etc.)
 ├── pubspec.yaml                             # Flutter dependencies, SDK constraints (^3.8.0), and asset declarations
 └── lib/
@@ -274,7 +283,7 @@ lendly/
     │   │       ├── pages/                   # UserProfilePage (KYC, appraiser entry, reviews, listings), EditProfilePage
     │   │       └── widgets/                 # TrustScoreCard, PersonalQrCodeCard, ReviewDialog
     │   ├── wallet/
-    │   │   ├── data/repositories/wallet_repository.dart # ORC streams, escrow hold/settle/refund & ledger reconciliation
+    │   │   ├── data/repositories/wallet_repository.dart # Read-only ORC streams & Cloud Functions escrow/reconciliation calls
     │   │   ├── domain/entities/             # Wallet & WalletTransaction entities
     │   │   └── presentation/                # OrcWalletScreen & CashInDialog (Stripe PHP-to-ORC top-ups)
     │   ├── insurance/                       # [Placeholder] Planned rental insurance module

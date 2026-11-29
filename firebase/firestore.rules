@@ -2,12 +2,18 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Prefer Firebase Auth custom claims (`admin: true`).
+    // Prototype email fallbacks require verified emails; personal developer
+    // Gmail addresses and legacy lendly emails are excluded.
     function isAdmin() {
       return request.auth != null && (
-        request.auth.token.email == 'admin-portal@lendly.internal' ||
-        request.auth.token.email == 'palenciajerjer28@gmail.com' ||
-        request.auth.token.email == 'admin@orchid.com' ||
-        request.auth.token.email == 'admin@lendly.com'
+        request.auth.token.get('admin', false) == true ||
+        (
+          request.auth.token.get('email_verified', false) == true && (
+            request.auth.token.get('email', '') == 'admin-portal@lendly.internal' ||
+            request.auth.token.get('email', '') == 'admin@orchid.com'
+          )
+        )
       );
     }
 
@@ -24,27 +30,27 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if true;
 
-      // Full access for administrators
-      allow write: if isAdmin();
+      // Users can create/update their own profile, but CANNOT set or tamper
+      // with privileged moderation, role, trust score, or balance fields.
+      // Admins have full create/update/delete access.
+      allow create: if isAdmin() || (
+        request.auth != null && request.auth.uid == userId &&
+        !request.resource.data.keys().hasAny([
+          'trustScore', 'trustScoreStats', 'trustScorePenalty',
+          'balance', 'totalFeesCollected', 'role', 'isAdmin', 'isBlocked'
+        ])
+      );
 
-      // Users can write their own document, but CANNOT modify trust score or balance fields.
-      // Trust score and wallet balances are computed server-side by Cloud Functions only.
-      allow create: if request.auth != null && request.auth.uid == userId
-        && !('trustScore' in request.resource.data)
-        && !('trustScoreStats' in request.resource.data)
-        && !('balance' in request.resource.data);
-      allow update: if request.auth != null &&
-        (
-          (request.auth.uid == userId &&
-           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustScore', 'trustScoreStats']))
-          ||
-          // Allow balance sync during atomic escrow settlement or admin block toggles
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isBlocked'])
-          ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'totalFeesCollected', 'role', 'isAdmin', 'email', 'updatedAt'])
-        );
+      allow update: if isAdmin() || (
+        request.auth != null && request.auth.uid == userId &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'trustScore', 'trustScoreStats', 'trustScorePenalty',
+          'balance', 'totalFeesCollected', 'role', 'isAdmin', 'isBlocked'
+        ])
+      );
+
+      allow delete: if isAdmin();
     }
-
 
     // ── Reviews collection ──────────────────────────────────────────────────
     match /reviews/{reviewId} {
@@ -65,8 +71,11 @@ service cloud.firestore {
 
     // ── Business Applications ────────────────────────────────────────────────
     match /business_applications/{appId} {
-      // Authenticated users can submit, read, and admins can review
-      allow read, write: if request.auth != null;
+      allow read: if isAdmin() || (request.auth != null && resource.data.userId == request.auth.uid);
+      allow create: if request.auth != null &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.get('status', 'pending') == 'pending';
+      allow update, delete: if isAdmin();
     }
 
     // ── Violation Reports ───────────────────────────────────────────────────
@@ -75,49 +84,58 @@ service cloud.firestore {
       allow read, write: if request.auth != null;
     }
 
-    // ── ORC Wallets & Transactions ───────────────────────────────────────────
+    // ── ORC Wallets & Transactions (Cloud Functions / Admin SDK writes only) ─
     match /wallets/{userId} {
       allow read: if request.auth != null && (request.auth.uid == userId || isAdmin());
-      allow write: if request.auth != null;
+      allow write: if false;
 
       match /transactions/{txId} {
         allow read: if request.auth != null && (request.auth.uid == userId || isAdmin());
-        allow write: if request.auth != null;
+        allow write: if false;
       }
 
       match /wallet_logs/{logId} {
         allow read: if request.auth != null && (request.auth.uid == userId || isAdmin());
-        allow write: if request.auth != null;
+        allow write: if false;
       }
     }
 
-    // ── Admin Wallet & Ledger ────────────────────────────────────────────────
+    // ── Admin Wallet & Ledger (Cloud Functions / Admin SDK writes only) ──────
     match /admin_wallet/{docId} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null;
+      allow read: if isAdmin();
+      allow write: if false;
 
       match /commissions/{commId} {
         allow read: if isAdmin();
-        allow write: if request.auth != null;
+        allow write: if false;
       }
 
       match /ledger/{ledgerId} {
         allow read: if isAdmin();
-        allow write: if request.auth != null;
+        allow write: if false;
       }
     }
 
-    // ── Stripe Processed Events (Internal server only) ───────────────────────
+    // ── Webhook Idempotency Collections (Internal server only) ───────────────
     match /stripe_events/{eventId} {
       allow read, write: if false;
     }
 
-    // ── All other collections (borrowings, payments, appraisals, etc.) ────────
-    match /{collection}/{docId} {
-      allow read, write: if request.auth != null &&
-        collection != 'wallets' &&
-        collection != 'admin_wallet' &&
-        collection != 'stripe_events';
+    match /didit_events/{eventId} {
+      allow read, write: if false;
+    }
+
+    // ── Explicit per-collection rules (replaces permissive wildcard catch-all)
+    match /borrowings/{docId} {
+      allow read, write: if request.auth != null;
+    }
+
+    match /payments/{docId} {
+      allow read, write: if request.auth != null;
+    }
+
+    match /appraisals/{docId} {
+      allow read, write: if request.auth != null;
     }
   }
 }

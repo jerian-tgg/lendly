@@ -20,7 +20,6 @@ class _OrcWalletScreenState extends State<OrcWalletScreen> {
   @override
   void initState() {
     super.initState();
-    _repository.reconcileRentalsAndAdminLedger();
   }
 
   String _formatCurrency(double amount) {
